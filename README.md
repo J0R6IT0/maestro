@@ -46,6 +46,9 @@ The following environment variables can be added to the compose file or to a .en
 | `EXCLUDED_LIBRARIES` | none | comma-separated names or ids | Libraries to not analyze and leave out of results (e.g. `Audiobooks, Podcasts`). |
 | `DEDUP_STRATEGY` | `title+artist` | `title+artist`, `title`, `off` | Which tracks count as duplicates by title: same title and a shared artist, same title only, or none. Tracks with the same audio are always duplicates. |
 | `DEDUP_LEVEL` | `recording` | `recording`, `song` | How alike duplicates by title must sound: the same recording (remasters, edits, compilation copies), or any version of the song (also remixes, live takes). Note that `title` strategy with `song` level may also merge unrelated songs that share a common title. |
+| `MIN_DURATION` | no limit | seconds, or with a unit, e.g. `60`, `60s`, `5m`, `1h` | Exclude from results tracks shorter than this. |
+| `MAX_DURATION` | no limit | seconds, or with a unit, e.g. `60`, `60s`, `5m`, `1h` | Exclude from results tracks longer than this. |
+| `MIN_DURATION_DECREASE` | no limit | percentage from 0 to 100, e.g. `50%` | Exclude from results tracks shorter than the seed by more than this (for `/path`, than the shorter of the two). |
 | `MAX_DURATION_INCREASE` | no limit | percentage, e.g. `50%` | Exclude from results tracks longer than the seed by more than this (for `/path`, than the longer of the two). |
 | `MIN_SIMILARITY` | `0%` | percentage, e.g. `60%` | Leave out of `/similar` results tracks whose `similarity` is below this. In general it is **NOT** recommended to set this variable unless your library is small or you have a specific use case. |
 | `LOG_LEVEL` | `info,ort=warn` | `error`, `warn`, `info`, `debug`, `trace` or a [filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives) | Log verbosity. |

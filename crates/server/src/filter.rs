@@ -13,8 +13,28 @@ const SAME_AUDIO: f32 = 0.011;
 #[derive(Clone, Copy)]
 pub struct Filter {
     versions: Option<(Match, Level)>,
+    min_duration: Option<i32>,
+    max_duration: Option<i32>,
+    min_duration_decrease: Option<f64>,
     max_duration_increase: Option<f64>,
     min_similarity: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct Durations {
+    min: i32,
+    max: i32,
+}
+
+impl Durations {
+    pub const ANY: Self = Self {
+        min: 0,
+        max: i32::MAX,
+    };
+
+    pub fn allow(self, duration: i32) -> bool {
+        duration <= 0 || (self.min..=self.max).contains(&duration)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,16 +60,41 @@ impl Level {
 
 impl Filter {
     pub fn from_env() -> Result<Self, env::Error> {
+        let min_duration = seconds("MIN_DURATION")?;
+        let max_duration = seconds("MAX_DURATION")?;
+        if let (Some(min), Some(max)) = (min_duration, max_duration)
+            && min > max
+        {
+            let reason = format!("must not be shorter than MIN_DURATION ({min}s)");
+            let value = env::var("MAX_DURATION").unwrap_or_default();
+            return Err(env::invalid("MAX_DURATION", value, reason));
+        }
         Ok(Self {
             versions: versions()?,
-            max_duration_increase: max_duration_increase()?,
+            min_duration,
+            max_duration,
+            min_duration_decrease: percentage("MIN_DURATION_DECREASE", 100.0)?,
+            max_duration_increase: percentage("MAX_DURATION_INCREASE", f64::INFINITY)?,
             min_similarity: min_similarity()?,
         })
     }
 
-    pub fn max_duration(&self, longest_seed: i32) -> Option<i32> {
-        let increase = self.max_duration_increase?;
-        (longest_seed > 0).then(|| (f64::from(longest_seed) * (1.0 + increase)).floor() as i32)
+    pub fn durations(&self, seeds: impl IntoIterator<Item = i32>) -> Durations {
+        let known: Vec<i32> = seeds.into_iter().filter(|&d| d > 0).collect();
+        let mut durations = Durations {
+            min: self.min_duration.unwrap_or(Durations::ANY.min),
+            max: self.max_duration.unwrap_or(Durations::ANY.max),
+        };
+        if let (Some(&shortest), Some(decrease)) = (known.iter().min(), self.min_duration_decrease)
+        {
+            let min = (f64::from(shortest) * (1.0 - decrease)).ceil() as i32;
+            durations.min = durations.min.max(min);
+        }
+        if let (Some(&longest), Some(increase)) = (known.iter().max(), self.max_duration_increase) {
+            let max = (f64::from(longest) * (1.0 + increase)).floor() as i32;
+            durations.max = durations.max.min(max);
+        }
+        durations
     }
 
     pub fn apply(
@@ -61,12 +106,12 @@ impl Filter {
     ) -> Result<Vec<(i32, Track)>> {
         let all: Vec<i32> = seeds.iter().chain(candidates).copied().collect();
         let mut tracks = store::tracks_by_idx(conn, &all)?;
-        let longest_seed = seeds
-            .iter()
-            .filter_map(|i| tracks.get(i))
-            .map(|t| t.duration)
-            .max();
-        let max_duration = self.max_duration(longest_seed.unwrap_or(0));
+        let durations = self.durations(
+            seeds
+                .iter()
+                .filter_map(|i| tracks.get(i))
+                .map(|t| t.duration),
+        );
         let duplicates = Duplicates::load(conn, &all, &tracks, self.versions)?;
 
         let mut taken: Vec<i32> = seeds
@@ -82,8 +127,7 @@ impl Filter {
             let Some(track) = tracks.get(&i) else {
                 continue;
             };
-            let is_too_long = max_duration.is_some_and(|max| track.duration > max);
-            if is_too_long || taken.iter().any(|&j| duplicates.are(i, j)) {
+            if !durations.allow(track.duration) || taken.iter().any(|&j| duplicates.are(i, j)) {
                 continue;
             }
             taken.push(i);
@@ -249,8 +293,23 @@ fn versions() -> Result<Option<(Match, Level)>, env::Error> {
     Ok(Some((matching, level)))
 }
 
-fn max_duration_increase() -> Result<Option<f64>, env::Error> {
-    percentage("MAX_DURATION_INCREASE", f64::INFINITY)
+fn seconds(name: &'static str) -> Result<Option<i32>, env::Error> {
+    let Some(value) = env::var(name) else {
+        return Ok(None);
+    };
+    let lower = value.trim().to_lowercase();
+    let (number, scale) = [("h", 3600.0), ("m", 60.0), ("s", 1.0)]
+        .into_iter()
+        .find_map(|(unit, scale)| Some((lower.strip_suffix(unit)?, scale)))
+        .unwrap_or((&lower, 1.0));
+    match number.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() && n >= 0.0 => Ok(Some((n * scale).round() as i32)),
+        _ => Err(env::invalid(
+            name,
+            value,
+            "expected a duration in seconds, e.g. 90, 90s, 5m or 1h",
+        )),
+    }
 }
 
 fn min_similarity() -> Result<f32, env::Error> {

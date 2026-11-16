@@ -11,7 +11,7 @@
 //!    If that fails too, the route is just A -> B.
 //! 2. Targets: N points evenly spaced along the route. The first is A and the last is B.
 //! 3. Corridor: for each target, a beam search finds the BEAM_WIDTH nearest tracks within the
-//!    duration limit. Targets are searched alternately from both ends towards the middle,
+//!    duration limits. Targets are searched alternately from both ends towards the middle,
 //!    and each search starts from the nearest tracks seen so far, so every search is local.
 //! 4. Path: every track found (route included) is a candidate for the target it's nearest to.
 //!    One candidate per target is chosen jointly (Viterbi), so that the sum over the path of
@@ -23,7 +23,7 @@
 //! Cost is about N · BEAM_WIDTH² per filter round, independently of library size.
 
 use crate::{
-    filter::Filter,
+    filter::{Durations, Filter},
     store::{self, Track},
 };
 use anyhow::Result;
@@ -69,8 +69,8 @@ pub fn find(
 
     let (route, route_seen) = find_route(index, a, b);
     let points: Vec<Vec<f32>> = route.iter().map(|&node| index.vector(node)).collect();
-    let max_duration = filter.max_duration(index.duration(a).max(index.duration(b)));
-    let mut explorer = Explorer::new(index, evenly_spaced(&points, n), BEAM_WIDTH, max_duration);
+    let durations = filter.durations([index.duration(a), index.duration(b)]);
+    let mut explorer = Explorer::new(index, evenly_spaced(&points, n), BEAM_WIDTH, durations);
     for &node in &route {
         explorer.measure(node);
     }
@@ -96,7 +96,7 @@ fn find_route(index: &SearchIndex, a: Node, b: Node) -> (Vec<Node>, usize) {
     let end_vectors = Array2::from_shape_vec((2, flat.len() / 2), flat).unwrap();
     let mut seen = 0;
     for width in [BEAM_WIDTH, ROUTE_RETRY_FACTOR * BEAM_WIDTH] {
-        let mut explored = Explorer::new(index, end_vectors.clone(), width, None);
+        let mut explored = Explorer::new(index, end_vectors.clone(), width, Durations::ANY);
         explored.search(1, Some(a));
         explored.search(0, Some(b));
         seen += explored.seen.len();
@@ -370,7 +370,7 @@ struct Explorer<'a> {
     /// One target per row.
     targets: Array2<f32>,
     width: usize,
-    max_duration: Option<i32>,
+    durations: Durations,
     seen: HashMap<Node, Measured>,
 }
 
@@ -379,20 +379,19 @@ impl<'a> Explorer<'a> {
         index: &'a SearchIndex,
         targets: Array2<f32>,
         width: usize,
-        max_duration: Option<i32>,
+        durations: Durations,
     ) -> Self {
         Self {
             index,
             targets,
             width,
-            max_duration,
+            durations,
             seen: HashMap::new(),
         }
     }
 
-    fn within_max_duration(&self, node: Node) -> bool {
-        self.max_duration
-            .is_none_or(|max| self.index.duration(node) <= max)
+    fn within_durations(&self, node: Node) -> bool {
+        self.durations.allow(self.index.duration(node))
     }
 
     fn measure(&mut self, node: Node) -> &Measured {
@@ -407,8 +406,8 @@ impl<'a> Explorer<'a> {
         })
     }
 
-    /// Beam search over the graph for the `width` tracks nearest to `target` that fit the max
-    /// duration. It starts from `seed`, or from the nearest tracks seen so far.
+    /// Beam search over the graph for the `width` tracks nearest to `target` that fit the duration
+    /// limits. It starts from `seed`, or from the nearest tracks seen so far.
     fn search(&mut self, target: usize, seed: Option<Node>) -> Vec<Node> {
         let (index, width) = (self.index, self.width);
         let mut seeds: Vec<Scored> = match seed {
@@ -436,7 +435,7 @@ impl<'a> Explorer<'a> {
         let mut found = Nearest::new(width);
         for start in seeds {
             beam.offer(start);
-            if self.within_max_duration(start.node) {
+            if self.within_durations(start.node) {
                 found.offer(start);
             }
         }
@@ -453,7 +452,7 @@ impl<'a> Explorer<'a> {
                     distance: self.measure(link).to_targets[target],
                     node: link,
                 };
-                if self.within_max_duration(link) {
+                if self.within_durations(link) {
                     found.offer(scored);
                 }
                 if beam.offer(scored) {
@@ -480,13 +479,13 @@ impl<'a> Explorer<'a> {
         links
     }
 
-    /// Every track in `found` that fits the max duration, except A and B, becomes a candidate for
+    /// Every track in `found` within the duration limits, except A and B, becomes a candidate for
     /// the inner target it's nearest to, so no track can be picked twice. Sorted by distance, then
     /// by node, so the same request always gives the same path.
     fn candidates(&self, found: &HashSet<Node>, a: Node, b: Node, n: usize) -> Vec<Candidate> {
         let mut candidates: Vec<Candidate> = found
             .iter()
-            .filter(|&&node| node != a && node != b && self.within_max_duration(node))
+            .filter(|&&node| node != a && node != b && self.within_durations(node))
             .map(|&node| {
                 let to_targets = &self.seen[&node].to_targets;
                 let target = (1..n - 1)
