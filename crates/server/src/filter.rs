@@ -58,6 +58,13 @@ impl Level {
     }
 }
 
+// Count whole seconds of allowed change before adding or subtracting them.
+// Parsing the percentage, dividing by 100 and multiplying by the duration
+// can leave an exact whole second up to two floats below its true value.
+fn allowed_change(seconds: i32, fraction: f64) -> i32 {
+    (f64::from(seconds) * fraction).next_up().next_up() as i32
+}
+
 impl Filter {
     pub fn from_env() -> Result<Self, env::Error> {
         let min_duration = seconds("MIN_DURATION")?;
@@ -87,11 +94,11 @@ impl Filter {
         };
         if let (Some(&shortest), Some(decrease)) = (known.iter().min(), self.min_duration_decrease)
         {
-            let min = (f64::from(shortest) * (1.0 - decrease)).ceil() as i32;
+            let min = shortest - allowed_change(shortest, decrease);
             durations.min = durations.min.max(min);
         }
         if let (Some(&longest), Some(increase)) = (known.iter().max(), self.max_duration_increase) {
-            let max = (f64::from(longest) * (1.0 + increase)).floor() as i32;
+            let max = longest.saturating_add(allowed_change(longest, increase));
             durations.max = durations.max.min(max);
         }
         durations
@@ -420,4 +427,57 @@ fn words(s: &str) -> String {
         .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Filter;
+
+    fn filter(decrease: f64, increase: f64) -> Filter {
+        Filter {
+            versions: None,
+            min_duration: None,
+            max_duration: None,
+            min_duration_decrease: Some(decrease),
+            max_duration_increase: Some(increase),
+            min_similarity: 0.0,
+        }
+    }
+
+    #[test]
+    fn duration_limits_include_exact_percentage_boundaries() {
+        let bounds = filter(0.70, 0.15).durations([100]);
+        assert!(bounds.allow(30));
+        assert!(bounds.allow(115));
+        assert!(!bounds.allow(29));
+        assert!(!bounds.allow(116));
+
+        let bounds = filter(0.29, 0.57).durations([100]);
+        assert!(bounds.allow(71));
+        assert!(bounds.allow(157));
+    }
+
+    #[test]
+    fn decimal_percentages_include_exact_whole_seconds() {
+        let bounds = filter(32.16 / 100.0, 64.32 / 100.0).durations([3125]);
+        assert!(bounds.allow(2120));
+        assert!(bounds.allow(5135));
+        assert!(!bounds.allow(2119));
+        assert!(!bounds.allow(5136));
+    }
+
+    #[test]
+    fn fractional_seconds_do_not_expand_duration_limits() {
+        let bounds = filter(0.25, 0.25).durations([101, 203]);
+        assert!(!bounds.allow(75));
+        assert!(bounds.allow(76));
+        assert!(bounds.allow(253));
+        assert!(!bounds.allow(254));
+    }
+
+    #[test]
+    fn large_increases_saturate_at_the_longest_duration() {
+        let bounds = filter(0.0, 1.0).durations([i32::MAX]);
+        assert!(bounds.allow(i32::MAX));
+    }
 }
